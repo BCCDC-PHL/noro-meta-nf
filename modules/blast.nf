@@ -1,113 +1,58 @@
-#!/usr/bin/env nextflow
-
-// possibly useful template  https://www.nextflow.io/docs/latest/process.html
-// using storeDir will only run the process if the output files DO NOT exist under the specified path
-// if they exist, process is skipped and output is passed as the existing files
-nextflow.enable.dsl=2
-
-import java.nio.file.Paths
-
 process make_blast_database {
-    storeDir "${projectDir}/cache/blast_db/${workflow_type}"
-    
+
+    tag { fasta.simpleName }
+
+    storeDir "${params.pipeline_cache}/blastdb/${fasta.simpleName}"
+
     input:
     path(fasta)
 
     output:
-    tuple path("${db_name}"), path("${db_name}.*")
+    tuple val("${fasta.simpleName}"), path("${fasta.simpleName}.*")
 
     script:
-    db_name = "${fasta.simpleName}"
-    workflow_type = "${fasta}" =~ /gtype/ ? "gtype" : "ptype" 
     """
-    makeblastdb -dbtype nucl -in ${fasta} -out ${db_name}
-    cp -P ${fasta} ${db_name}
+    makeblastdb -dbtype nucl -in ${fasta} -out ${fasta.simpleName}
     """
 }
 
-process blastn_local {
+process blastn {
 
-    tag {sample_id}
+    tag { sample_id }
 
-    label 'heavy_ram'
-
-    publishDir "${params.outdir}/blastn/", pattern: "${sample_id}*.tsv" , mode:'copy'
+    publishDir "${params.outdir}/${sample_id}/", pattern: "${sample_id}_blastn*.tsv", mode: 'copy'
 
     input:
-    tuple val(sample_id), path(contig_file)
+    tuple val(sample_id), path(contigs)
+    tuple val(db_name), path(db_files)
 
     output:
-    tuple val(sample_id), path("${sample_id}*.tsv")
+    tuple val(sample_id), path("${sample_id}_blastn.tsv"), emit: hits
+    tuple val(sample_id), path("${sample_id}_blastn_top_hits.tsv"), emit: top_hits
+    tuple val(sample_id), path("${sample_id}_blastn_provenance.yml"), emit: provenance
 
     script:
+    // bitscore is column 12, which the top-hit sort relies on
+    def outfmt = 'qseqid sseqid pident length qlen slen qstart qend sstart send evalue bitscore'
     """
-
-    export BLASTDB="${params.blast_db_path}"
+    printf -- "- process_name: ${task.process}\\n" >> ${sample_id}_blastn_provenance.yml
+    printf -- "  tools:\\n"                         >> ${sample_id}_blastn_provenance.yml
+    printf -- "    - tool_name: blastn\\n"          >> ${sample_id}_blastn_provenance.yml
+    printf -- "      tool_version: \$(blastn -version 2>&1 | head -n1 | cut -d' ' -f2)\\n" >> ${sample_id}_blastn_provenance.yml
+    printf -- "      parameters:\\n"                >> ${sample_id}_blastn_provenance.yml
+    printf -- "        - parameter: database\\n"    >> ${sample_id}_blastn_provenance.yml
+    printf -- "          value: ${db_name}\\n"      >> ${sample_id}_blastn_provenance.yml
 
     blastn \
-    -num_threads ${task.cpus} \
-    -query ${contig_file} \
-    -db ${params.blast_db_name} \
-    -outfmt "6 ${params.blast_outfmt}" > ${sample_id}_blastn.tsv
-    """
-}
+        -num_threads ${task.cpus} \
+        -query ${contigs} \
+        -db ${db_name} \
+        -outfmt "6 ${outfmt}" \
+        > ${sample_id}_blastn.tsv
 
-process filter_alignments {
-
-    tag {sample_id}
-
-    publishDir "${params.outdir}/blastn/${workflow_type}", pattern: "${sample_id}*filter.tsv" , mode:'copy'
-
-    input: 
-    tuple val(sample_id), path(blast_output), path(self_blast_scores)
-
-    output:
-    tuple val(sample_id), path("${sample_id}*filter.tsv")
-
-    script:
-    workflow_type = "${self_blast_scores}" =~ /gtype/ ? "gtype" : "ptype" 
-    """
-    filter_alignments.py ${blast_output} --metric bsr --ref_scores ${self_blast_scores} --min_cov ${params.min_blast_cov} --min_id ${params.min_blast_id} --output ${sample_id}_blastn_${workflow_type}_filter.tsv
-    """
-
-}
-
-process get_best_references {
-
-    tag {sample_id}
-
-    publishDir "${params.outdir}/blastn/${workflow_type}/final_refs", pattern: "${sample_id}.ref.fasta" , mode:'copy'
-
-    input:
-    tuple val(sample_id), path(blast_filtered), path(reference_fasta)
-
-    output:
-    tuple val(sample_id), path("${sample_id}.ref.fasta")
-
-    script: 
-    contig_mode = params.assemble ? "--contig_mode" : "" 
-    workflow_type = "${blast_filtered}" =~ /gtype/ ? "gtype" : "ptype" 
-    """
-    get_references.py --blast ${blast_filtered} --metric bsr --seqs ${reference_fasta} ${contig_mode} --output ${sample_id}.ref.fasta
-    """
-}
-
-process run_blastx {
-
-    tag {sample_id}
-
-    publishDir "${params.outdir}/blastx/", pattern: "${sample_id}*.tsv" , mode:'copy'
-
-    input:
-    tuple val(sample_id), path(contig_file)
-
-    output:
-    tuple val(sample_id), path("${sample_id}*.tsv")
-
-    script:
-    //workflow_type = "${diamond_db}" =~ /gtype/ ? "gtype" : "ptype" 
-    """
-    # diamond blastx --threads ${task.cpus} -d  -q ${contig_file} -o ${sample_id}_blastx.tsv --outfmt "6 qseqid sseqid pident qlen slen bitscore score"
-    blastx -remote -db nr -query ${contig_file} -outfmt "6 qseqid sseqid pident length saccver scinames scomnames sblastnames sskingdoms stitle staxids evalue bitscore" > ${sample_id}.blastx.tsv
+    printf "sample_id\\t${outfmt.replace(' ', '\\t')}\\n" > ${sample_id}_blastn_top_hits.tsv
+    sort -t \$'\\t' -k1,1 -k12,12gr ${sample_id}_blastn.tsv \
+        | awk -v s=${sample_id} 'BEGIN{FS=OFS="\\t"} !seen[\$1]++ {print s, \$0}' \
+        >> ${sample_id}_blastn_top_hits.tsv
     """
 }
